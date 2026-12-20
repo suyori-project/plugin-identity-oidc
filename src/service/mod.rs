@@ -125,6 +125,15 @@ impl PluginLifecycle for OidcPlugin {
     }
 
     async fn health_check(&self) -> HealthReport {
+        if self.inner.config.scim_bearer_token.is_some() {
+            let inner = self.inner.clone();
+            let ready =
+                tokio::task::spawn_blocking(move || inner.scim_store.blocking_read().available())
+                    .await;
+            if !matches!(ready, Ok(true)) {
+                return HealthReport::unhealthy("SCIM directory unavailable");
+            }
+        }
         if let Err(err) = self.inner.config.validate_issuer_url() {
             return HealthReport::unhealthy(format!("invalid OIDC issuer URL: {err}"));
         }

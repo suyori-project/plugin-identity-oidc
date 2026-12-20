@@ -8,10 +8,11 @@
 mod filter;
 mod groups;
 mod models;
+mod patch;
+mod storage;
 mod users;
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -21,53 +22,27 @@ use suyori_plugin_sdk::SecretString;
 use crate::claims::constant_time_eq;
 
 use self::filter::split_path_and_query;
-use self::models::{
-    SCHEMA_ERROR, SCIM_CONTENT_TYPE, ScimErrorBody, ScimGroupRecord, ScimSnapshot, ScimUserRecord,
-};
+use self::models::{SCHEMA_ERROR, SCIM_CONTENT_TYPE, ScimErrorBody, ScimSnapshot};
 
 /// SCIM 2.0 directory state used to render compliant responses and emit canonical principal deltas.
 #[derive(Debug, Default)]
 pub struct ScimStore {
-    pub(super) users: BTreeMap<String, ScimUserRecord>,
-    pub(super) groups: BTreeMap<String, ScimGroupRecord>,
-    state_path: Option<PathBuf>,
+    directory: storage::Directory,
+    write_failed: bool,
 }
 
 impl ScimStore {
-    /// Load SCIM directory state from an optional JSON snapshot file, or start empty in memory.
+    /// Use memory only when no directory path has been configured. A failed
+    /// load keeps the configured store unavailable until the file is restored.
     pub fn open_or_default(state_path: Option<PathBuf>) -> Self {
-        let Some(path) = state_path else {
-            return Self::default();
-        };
-
-        let snapshot = match fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<ScimSnapshot>(&bytes) {
-                Ok(snap) => snap,
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to parse SCIM state snapshot; starting with empty projection"
-                    );
-                    ScimSnapshot::default()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ScimSnapshot::default(),
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "failed to read SCIM state snapshot; starting with empty projection"
-                );
-                ScimSnapshot::default()
-            }
-        };
-
         Self {
-            users: snapshot.users,
-            groups: snapshot.groups,
-            state_path: Some(path),
+            directory: storage::Directory::open(state_path),
+            write_failed: false,
         }
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        !self.write_failed && self.directory.available()
     }
 
     /// Handle an inbound SCIM 2.0 request and return the HTTP response plus principal sync deltas.
@@ -88,6 +63,36 @@ impl ScimStore {
             return scim_error(401, "Invalid or missing SCIM bearer token");
         }
 
+        let method = method.trim().to_ascii_uppercase();
+        let write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+        let result = self.directory.transaction(write, |snapshot| {
+            snapshot.dispatch(&method, raw_path, query_string, body)
+        });
+        match result {
+            Ok(response) => {
+                if write && (200..300).contains(&response.status_code) {
+                    self.write_failed = false;
+                }
+                response
+            }
+            Err(err) => {
+                if write && err.kind() != std::io::ErrorKind::WouldBlock {
+                    self.write_failed = true;
+                }
+                scim_error(503, "SCIM directory unavailable")
+            }
+        }
+    }
+}
+
+impl ScimSnapshot {
+    fn dispatch(
+        &mut self,
+        method: &str,
+        raw_path: &str,
+        query_string: &str,
+        body: &[u8],
+    ) -> HandleScimResponse {
         let (prefix, normalized_path, query) = split_path_and_query(raw_path, query_string);
         let segments: Vec<&str> = normalized_path
             .trim_matches('/')
@@ -95,10 +100,9 @@ impl ScimStore {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let method_upper = method.trim().to_ascii_uppercase();
         let query_ref = query.as_deref();
 
-        match (method_upper.as_str(), segments.as_slice()) {
+        match (method, segments.as_slice()) {
             ("GET", ["ServiceProviderConfig"]) => json_response(
                 200,
                 json!({
@@ -131,70 +135,22 @@ impl ScimStore {
             _ => scim_error(404, "SCIM resource not found"),
         }
     }
-
-    pub(super) fn persist(&self) {
-        let Some(path) = &self.state_path else {
-            return;
-        };
-
-        let snapshot = ScimSnapshot {
-            users: self.users.clone(),
-            groups: self.groups.clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
-            tracing::error!("failed to serialize SCIM state snapshot");
-            return;
-        };
-
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            tracing::error!(
-                path = %parent.display(),
-                error = %err,
-                "failed to create SCIM state parent directory"
-            );
-            return;
-        }
-
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-        if let Err(err) = fs::write(&tmp_path, bytes) {
-            tracing::error!(
-                path = %tmp_path.display(),
-                error = %err,
-                "failed to write temporary SCIM state snapshot"
-            );
-            return;
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            tracing::error!(
-                path = %path.display(),
-                error = %err,
-                "failed to atomically replace SCIM state snapshot"
-            );
-            let _ = fs::remove_file(&tmp_path);
-        }
-    }
 }
 
 fn verify_bearer_header(headers: &HashMap<String, String>, expected: &SecretString) -> bool {
-    let Some(auth_val) = headers
+    let mut values = headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .map(|(_, v)| v.as_str())
-    else {
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let (Some((_, value)), None) = (values.next(), values.next()) else {
         return false;
     };
-
-    let Some(token) = auth_val
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_val.strip_prefix("bearer "))
-    else {
+    let Some((scheme, payload)) = value.split_once(' ') else {
         return false;
     };
-
-    constant_time_eq(token.trim().as_bytes(), expected.expose().as_bytes())
+    let token = payload.trim();
+    scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && constant_time_eq(token.as_bytes(), expected.expose().as_bytes())
 }
 
 pub(super) fn json_response(
@@ -242,7 +198,17 @@ pub(super) fn json_response_with_location(
 }
 
 pub(super) fn scim_error(status_code: u32, detail: &str) -> HandleScimResponse {
+    let kind = (status_code == 409).then_some("uniqueness");
+    scim_typed_error(status_code, kind, detail)
+}
+
+fn scim_typed_error(
+    status_code: u32,
+    scim_type: Option<&'static str>,
+    detail: &str,
+) -> HandleScimResponse {
     let err = ScimErrorBody {
+        scim_type,
         schemas: vec![SCHEMA_ERROR],
         status: status_code.to_string(),
         detail: detail.to_owned(),

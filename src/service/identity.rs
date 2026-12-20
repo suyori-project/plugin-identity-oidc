@@ -325,15 +325,21 @@ impl IdentityPluginService for OidcPlugin {
     ) -> ServiceResult<impl Encodable<HandleScimResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
         let headers: HashMap<String, String> = req.headers.into_iter().collect();
-        let mut store = self.inner.scim_store.write().await;
-        let response = store.handle_request(
-            self.inner.config.scim_bearer_token.as_ref(),
-            &req.method,
-            &req.path,
-            &req.query_string,
-            &req.body,
-            &headers,
-        );
+        let inner = self.inner.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            inner.scim_store.blocking_write().handle_request(
+                inner.config.scim_bearer_token.as_ref(),
+                &req.method,
+                &req.path,
+                &req.query_string,
+                &req.body,
+                &headers,
+            )
+        })
+        .await
+        .map_err(|_| {
+            suyori_contracts::connectrpc::ConnectError::internal("SCIM directory task failed")
+        })?;
         Ok(Response::new(response))
     }
 }

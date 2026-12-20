@@ -6,15 +6,15 @@ use serde_json::{Value, json};
 use suyori_contracts::suyori::plugin::v1::HandleScimResponse;
 use uuid::Uuid;
 
-use super::filter::{extract_member_filter_id, extract_member_ids, paginate, parse_scim_query};
-use super::models::{
-    SCHEMA_GROUP, SCHEMA_LIST_RESPONSE, ScimGroupPayload, ScimGroupRecord, ScimPatchRequest,
-};
-use super::{ScimStore, json_response, json_response_with_location, scim_error};
+use super::filter::{paginate, parse_scim_query};
+use super::models::{SCHEMA_GROUP, SCHEMA_LIST_RESPONSE, ScimGroupPayload, ScimGroupRecord};
+use super::{ScimSnapshot, json_response, json_response_with_location, scim_error};
 
-impl ScimStore {
+impl ScimSnapshot {
     pub(super) fn list_groups(&self, query: Option<&str>) -> HandleScimResponse {
-        let parsed = parse_scim_query(query);
+        let Some(parsed) = parse_scim_query(query, &["id", "displayname"]) else {
+            return super::scim_typed_error(400, Some("invalidFilter"), "Unsupported SCIM filter");
+        };
         let matched: Vec<Value> = self
             .groups
             .values()
@@ -22,7 +22,7 @@ impl ScimStore {
                 Some(f) => match f.attr.as_str() {
                     "displayname" => g.display_name.eq_ignore_ascii_case(&f.value),
                     "id" => g.id == f.value,
-                    _ => true,
+                    _ => false,
                 },
                 None => true,
             })
@@ -55,7 +55,7 @@ impl ScimStore {
     pub(super) fn create_group(&mut self, prefix: &str, body: &[u8]) -> HandleScimResponse {
         let payload: ScimGroupPayload = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM Group payload: {err}")),
+            Err(_) => return scim_error(400, "Invalid SCIM Group payload"),
         };
 
         let Some(display_name) = payload
@@ -68,17 +68,17 @@ impl ScimStore {
             return scim_error(400, "SCIM Group requires non-empty `displayName`");
         };
 
-        let id = payload
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let id = Uuid::new_v4().to_string();
 
-        let member_user_ids: BTreeSet<String> = payload
-            .members
-            .into_iter()
-            .map(|m| m.value)
-            .filter(|v| !v.trim().is_empty())
-            .collect();
+        if payload.members.iter().any(|m| {
+            m.kind
+                .as_ref()
+                .is_some_and(|t| !t.eq_ignore_ascii_case("user"))
+        }) {
+            return scim_error(400, "Group members must reference users");
+        }
+        let member_user_ids: BTreeSet<String> =
+            payload.members.into_iter().map(|m| m.value).collect();
 
         let group = ScimGroupRecord {
             id: id.clone(),
@@ -88,7 +88,6 @@ impl ScimStore {
         let rendered = self.render_group(&group);
         let location = format!("{prefix}/Groups/{id}");
         self.groups.insert(id, group);
-        self.persist();
 
         let upserted = self.principals_for_user_ids(&member_user_ids);
         json_response_with_location(201, rendered, upserted, Vec::new(), &location)
@@ -101,7 +100,7 @@ impl ScimStore {
 
         let payload: ScimGroupPayload = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM Group payload: {err}")),
+            Err(_) => return scim_error(400, "Invalid SCIM Group payload"),
         };
 
         let Some(display_name) = payload
@@ -114,12 +113,15 @@ impl ScimStore {
             return scim_error(400, "SCIM Group requires non-empty `displayName`");
         };
 
-        let member_user_ids: BTreeSet<String> = payload
-            .members
-            .into_iter()
-            .map(|m| m.value)
-            .filter(|v| !v.trim().is_empty())
-            .collect();
+        if payload.members.iter().any(|m| {
+            m.kind
+                .as_ref()
+                .is_some_and(|t| !t.eq_ignore_ascii_case("user"))
+        }) {
+            return scim_error(400, "Group members must reference users");
+        }
+        let member_user_ids: BTreeSet<String> =
+            payload.members.into_iter().map(|m| m.value).collect();
 
         let affected: BTreeSet<String> = previous
             .member_user_ids
@@ -134,7 +136,6 @@ impl ScimStore {
         };
         let rendered = self.render_group(&group);
         self.groups.insert(id.to_owned(), group);
-        self.persist();
 
         let upserted = self.principals_for_user_ids(&affected);
         json_response(200, rendered, upserted, Vec::new())
@@ -145,62 +146,16 @@ impl ScimStore {
             return scim_error(404, "SCIM group not found");
         };
 
-        let patch: ScimPatchRequest = match serde_json::from_slice(body) {
-            Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM PatchOp payload: {err}")),
-        };
-
         let mut affected = group.member_user_ids.clone();
-
-        for op in patch.operations {
-            let op_name = op.op.to_ascii_lowercase();
-            let path = op.path.unwrap_or_default();
-            let path_lower = path.to_ascii_lowercase();
-
-            match op_name.as_str() {
-                "add" if path_lower == "members" => {
-                    for member_id in extract_member_ids(op.value) {
-                        affected.insert(member_id.clone());
-                        group.member_user_ids.insert(member_id);
-                    }
-                }
-                "replace" if path_lower == "members" => {
-                    group.member_user_ids.clear();
-                    for member_id in extract_member_ids(op.value) {
-                        affected.insert(member_id.clone());
-                        group.member_user_ids.insert(member_id);
-                    }
-                }
-                "replace" if path_lower == "displayname" => {
-                    if let Some(Value::String(name)) = op.value
-                        && !name.trim().is_empty()
-                    {
-                        group.display_name = name;
-                    }
-                }
-                "remove" if path_lower.starts_with("members") => {
-                    if let Some(target_id) = extract_member_filter_id(&path) {
-                        affected.insert(target_id.clone());
-                        group.member_user_ids.remove(&target_id);
-                    } else {
-                        let to_remove = extract_member_ids(op.value);
-                        if to_remove.is_empty() {
-                            group.member_user_ids.clear();
-                        } else {
-                            for member_id in to_remove {
-                                affected.insert(member_id.clone());
-                                group.member_user_ids.remove(&member_id);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if let Err(error) =
+            super::patch::patch_group(&mut group, body, |member| self.users.contains_key(member))
+        {
+            return error.response();
         }
+        affected.extend(group.member_user_ids.iter().cloned());
 
         let rendered = self.render_group(&group);
         self.groups.insert(id.to_owned(), group);
-        self.persist();
 
         let upserted = self.principals_for_user_ids(&affected);
         json_response(200, rendered, upserted, Vec::new())
@@ -210,7 +165,6 @@ impl ScimStore {
         let Some(removed) = self.groups.remove(id) else {
             return scim_error(404, "SCIM group not found");
         };
-        self.persist();
 
         let upserted = self.principals_for_user_ids(&removed.member_user_ids);
         HandleScimResponse {
