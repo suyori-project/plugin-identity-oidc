@@ -11,7 +11,7 @@ Official OpenID Connect and SCIM 2.0 identity plugin for [Suyori](https://github
 - **Client Authentication**: Defaults to `client_secret_basic` (RFC 6749 §2.3.1 HTTP Basic auth) when a client secret is configured, with optional `OIDC_TOKEN_AUTH_METHOD=client_secret_post`.
 - **Device Authorization Grant (RFC 8628)**: Starts device login flows, polls token endpoints, and surfaces `slow_down` backoff via response metadata (`x-suyori-slow-down` and `retry-after`).
 - **Credential Validation**: Cryptographically verifies JWT bearer tokens via JWKS first, or validates opaque access tokens via RFC 7662 introspection and `/userinfo`.
-- **Inbound SCIM 2.0**: Handles authenticated `/Users` and `/Groups` `GET` (with `filter`, `startIndex`, `count`), `POST`, `PUT`, `PATCH`, and `DELETE`, returning `Content-Type: application/scim+json` (and `Location` on `201 Created`) alongside canonical principal deltas for Suyori Core. Canonical SCIM principal persistence lives in Suyori Core; `SCIM_STATE_FILE` optionally persists the plugin's local directory projection across restarts.
+- **Inbound SCIM 2.0** translates authenticated User and Group requests into principal changes for Core. The plugin supports GET, POST, PUT, PATCH and DELETE. Lists accept equality filters, `startIndex` and `count`, with at most 200 resources per page.
 
 ## Configuration
 
@@ -41,3 +41,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
+
+## Provisioning
+
+Set `SCIM_BEARER_TOKEN_FILE` to a mounted credential. Use the OIDC subject as the User's `externalId` when creating an account. The plugin assigns the resource ID and keeps the subject binding stable. Omitting `active` on replacement preserves the existing activation state. Change memberships through [Group resources](https://www.rfc-editor.org/rfc/rfc7643.html#section-4.1.2). The plugin ignores read-only group lists on User creation and replacement.
+
+Core owns accounts, roles and sessions. The adapter needs its own directory projection to answer subsequent SCIM requests. Without `SCIM_STATE_FILE`, that projection lasts only for the current process. For durable provisioning, set it to a JSON file path in a private writable directory on persistent storage. The adapter creates a sibling lock file and atomically replaces the snapshot after a successful change. Multiple writers need the same volume with file locking and atomic rename support.
+
+A busy writer returns 503. Retry the request after the current write finishes. If the snapshot is unreadable or inconsistent, restore a valid backup before retrying. The adapter does not replace a corrupt file with an empty directory.
+
+Run `docker build -t suyori-identity:test .` followed by `python3 -B tests/container_scim.py suyori-identity:test` on Linux to check the adapter across process restarts.

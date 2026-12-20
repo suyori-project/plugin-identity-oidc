@@ -25,7 +25,6 @@ pub struct ScimUserRecord {
     pub display_name: String,
     pub email: String,
     pub active: bool,
-    pub extra_groups: BTreeSet<String>,
 }
 
 impl ScimUserRecord {
@@ -45,8 +44,6 @@ pub struct ScimGroupRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ScimUserPayload {
     #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
     pub external_id: Option<String>,
     #[serde(default)]
     pub user_name: Option<String>,
@@ -58,8 +55,6 @@ pub struct ScimUserPayload {
     pub emails: Vec<ScimEmailPayload>,
     #[serde(default)]
     pub active: Option<bool>,
-    #[serde(default)]
-    pub groups: Vec<ScimGroupRefPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,18 +76,8 @@ pub struct ScimEmailPayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ScimGroupRefPayload {
-    #[serde(default)]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub display: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimGroupPayload {
-    #[serde(default)]
-    pub id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -102,6 +87,8 @@ pub struct ScimGroupPayload {
 #[derive(Debug, Deserialize)]
 pub struct ScimMemberPayload {
     pub value: String,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +111,8 @@ pub struct ScimErrorBody {
     pub schemas: Vec<&'static str>,
     pub status: String,
     pub detail: String,
+    #[serde(rename = "scimType", skip_serializing_if = "Option::is_none")]
+    pub scim_type: Option<&'static str>,
 }
 
 pub fn build_user_record(
@@ -149,12 +138,6 @@ pub fn build_user_record(
         .unwrap_or_else(|| user_name.clone());
 
     let email = pick_primary_email(&payload.emails).unwrap_or_default();
-    let extra_groups = payload
-        .groups
-        .into_iter()
-        .filter_map(|g| g.display.or(g.value))
-        .filter(|s| !s.trim().is_empty())
-        .collect();
 
     ScimUserRecord {
         id,
@@ -163,7 +146,6 @@ pub fn build_user_record(
         display_name,
         email,
         active: payload.active.unwrap_or(true),
-        extra_groups,
     }
 }
 

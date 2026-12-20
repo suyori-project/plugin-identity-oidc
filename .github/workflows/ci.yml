@@ -10,5 +10,20 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  scim:
+    name: SCIM container lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the standalone identity adapter
+        run: docker build -t suyori-identity:test .
+      - name: Verify SCIM changes and durable recovery over ConnectRPC
+        run: python3 -B tests/container_scim.py suyori-identity:test
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

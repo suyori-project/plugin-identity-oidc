@@ -8,14 +8,17 @@ use uuid::Uuid;
 
 use super::filter::{paginate, parse_scim_query};
 use super::models::{
-    SCHEMA_LIST_RESPONSE, SCHEMA_USER, ScimEmailPayload, ScimPatchRequest, ScimUserPayload,
-    ScimUserRecord, build_user_record, pick_primary_email,
+    SCHEMA_LIST_RESPONSE, SCHEMA_USER, ScimUserPayload, ScimUserRecord, build_user_record,
 };
-use super::{ScimStore, json_response, json_response_with_location, scim_error};
+use super::{ScimSnapshot, json_response, json_response_with_location, scim_error};
 
-impl ScimStore {
+impl ScimSnapshot {
     pub(super) fn list_users(&self, query: Option<&str>) -> HandleScimResponse {
-        let parsed = parse_scim_query(query);
+        let Some(parsed) =
+            parse_scim_query(query, &["username", "externalid", "id", "emails.value"])
+        else {
+            return super::scim_typed_error(400, Some("invalidFilter"), "Unsupported SCIM filter");
+        };
         let matched: Vec<Value> = self
             .users
             .values()
@@ -28,7 +31,7 @@ impl ScimStore {
                         .is_some_and(|ext| ext == f.value.as_str()),
                     "id" => u.id == f.value,
                     "emails.value" => u.email.eq_ignore_ascii_case(&f.value),
-                    _ => true,
+                    _ => false,
                 },
                 None => true,
             })
@@ -59,9 +62,9 @@ impl ScimStore {
     }
 
     pub(super) fn create_user(&mut self, prefix: &str, body: &[u8]) -> HandleScimResponse {
-        let mut payload: ScimUserPayload = match serde_json::from_slice(body) {
+        let payload: ScimUserPayload = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM User payload: {err}")),
+            Err(_) => return scim_error(400, "Invalid SCIM User payload"),
         };
 
         let Some(user_name) = payload
@@ -82,11 +85,7 @@ impl ScimStore {
             return scim_error(409, "SCIM user with this userName already exists");
         }
 
-        let id = payload
-            .id
-            .take()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let id = Uuid::new_v4().to_string();
 
         let record = build_user_record(id.clone(), user_name, payload);
         let deactivated = if record.active {
@@ -98,19 +97,18 @@ impl ScimStore {
         let principal = self.user_to_principal(&record);
         let location = format!("{prefix}/Users/{id}");
         self.users.insert(id, record);
-        self.persist();
 
         json_response_with_location(201, rendered, vec![principal], deactivated, &location)
     }
 
     pub(super) fn replace_user(&mut self, id: &str, body: &[u8]) -> HandleScimResponse {
-        if !self.users.contains_key(id) {
+        let Some(previous) = self.users.get(id) else {
             return scim_error(404, "SCIM user not found");
-        }
+        };
 
         let payload: ScimUserPayload = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM User payload: {err}")),
+            Err(_) => return scim_error(400, "Invalid SCIM User payload"),
         };
 
         let Some(user_name) = payload
@@ -123,6 +121,14 @@ impl ScimStore {
             return scim_error(400, "SCIM User requires non-empty `userName`");
         };
 
+        // externalId is the OIDC subject binding. An omitted binding or
+        // activation flag on PUT must not transfer or re-enable the account.
+        let mut payload = payload;
+        if payload.external_id.is_some() && payload.external_id != previous.external_id {
+            return super::patch::PatchError::Immutable.response();
+        }
+        payload.external_id = previous.external_id.clone();
+        payload.active = Some(payload.active.unwrap_or(previous.active));
         let record = build_user_record(id.to_owned(), user_name, payload);
         let deactivated = if record.active {
             Vec::new()
@@ -132,7 +138,6 @@ impl ScimStore {
         let rendered = self.render_user(&record);
         let principal = self.user_to_principal(&record);
         self.users.insert(id.to_owned(), record);
-        self.persist();
 
         json_response(200, rendered, vec![principal], deactivated)
     }
@@ -142,44 +147,8 @@ impl ScimStore {
             return scim_error(404, "SCIM user not found");
         };
 
-        let patch: ScimPatchRequest = match serde_json::from_slice(body) {
-            Ok(p) => p,
-            Err(err) => return scim_error(400, &format!("Invalid SCIM PatchOp payload: {err}")),
-        };
-
-        for op in patch.operations {
-            let op_name = op.op.to_ascii_lowercase();
-            let path_lower = op.path.as_deref().map(str::to_ascii_lowercase);
-            match (op_name.as_str(), path_lower.as_deref(), op.value) {
-                ("replace" | "add", Some("active"), Some(Value::Bool(active))) => {
-                    user.active = active;
-                }
-                ("replace" | "add", Some("username"), Some(Value::String(v))) => {
-                    if !v.trim().is_empty() {
-                        user.user_name = v;
-                    }
-                }
-                ("replace" | "add", Some("displayname"), Some(Value::String(v))) => {
-                    user.display_name = v;
-                }
-                ("replace" | "add", Some("externalid"), Some(Value::String(v))) => {
-                    user.external_id = (!v.trim().is_empty()).then_some(v);
-                }
-                ("replace" | "add", Some("emails"), Some(val)) => {
-                    if let Ok(emails) = serde_json::from_value::<Vec<ScimEmailPayload>>(val)
-                        && let Some(email) = pick_primary_email(&emails)
-                    {
-                        user.email = email;
-                    }
-                }
-                ("replace" | "add", None, Some(Value::Object(map))) => {
-                    apply_user_patch_map(&mut user, &map);
-                }
-                ("remove", Some("externalid"), _) => {
-                    user.external_id = None;
-                }
-                _ => {}
-            }
+        if let Err(error) = super::patch::patch_user(&mut user, body) {
+            return error.response();
         }
 
         let deactivated = if user.active {
@@ -190,7 +159,6 @@ impl ScimStore {
         let rendered = self.render_user(&user);
         let principal = self.user_to_principal(&user);
         self.users.insert(id.to_owned(), user);
-        self.persist();
 
         json_response(200, rendered, vec![principal], deactivated)
     }
@@ -203,7 +171,6 @@ impl ScimStore {
         for group in self.groups.values_mut() {
             group.member_user_ids.remove(id);
         }
-        self.persist();
 
         HandleScimResponse {
             status_code: 204,
@@ -215,7 +182,7 @@ impl ScimStore {
     }
 
     pub(super) fn user_groups(&self, user: &ScimUserRecord) -> Vec<String> {
-        let mut names = user.extra_groups.clone();
+        let mut names = BTreeSet::new();
         for group in self.groups.values() {
             if group.member_user_ids.contains(&user.id) {
                 names.insert(group.display_name.clone());
@@ -237,7 +204,11 @@ impl ScimStore {
             display_name: user.display_name.clone(),
             email: user.email.clone(),
             active: user.active,
-            groups: self.user_groups(user),
+            groups: if user.active {
+                self.user_groups(user)
+            } else {
+                Vec::new()
+            },
             claims: claims.into_iter().collect(),
             ..Default::default()
         }
@@ -284,28 +255,5 @@ impl ScimStore {
             map.insert("externalId".to_owned(), Value::String(ext.clone()));
         }
         obj
-    }
-}
-
-fn apply_user_patch_map(user: &mut ScimUserRecord, map: &serde_json::Map<String, Value>) {
-    if let Some(active) = map.get("active").and_then(Value::as_bool) {
-        user.active = active;
-    }
-    if let Some(v) = map.get("userName").and_then(Value::as_str)
-        && !v.trim().is_empty()
-    {
-        user.user_name = v.to_owned();
-    }
-    if let Some(v) = map.get("displayName").and_then(Value::as_str) {
-        user.display_name = v.to_owned();
-    }
-    if let Some(v) = map.get("externalId").and_then(Value::as_str) {
-        user.external_id = (!v.trim().is_empty()).then_some(v.to_owned());
-    }
-    if let Some(emails_val) = map.get("emails")
-        && let Ok(emails) = serde_json::from_value::<Vec<ScimEmailPayload>>(emails_val.clone())
-        && let Some(email) = pick_primary_email(&emails)
-    {
-        user.email = email;
     }
 }

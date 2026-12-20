@@ -1,6 +1,4 @@
-//! SCIM 2.0 path normalization, RFC 7644 query parsing, filtering, pagination, and patch helpers.
-
-use serde_json::Value;
+//! SCIM 2.0 path normalization, RFC 7644 query parsing, filtering, and pagination.
 
 /// Parsed RFC 7644 query parameters (`filter`, `startIndex`, `count`).
 #[derive(Debug, Clone, Default)]
@@ -53,21 +51,23 @@ pub fn split_path_and_query<'a>(
 }
 
 /// Parse RFC 7644 `filter`, `startIndex`, and `count` query parameters.
-pub fn parse_scim_query(query: Option<&str>) -> ScimQuery {
+pub fn parse_scim_query(query: Option<&str>, attributes: &[&str]) -> Option<ScimQuery> {
     let mut parsed = ScimQuery {
         filter: None,
         start_index: 1,
         count: None,
     };
     let Some(raw) = query else {
-        return parsed;
+        return Some(parsed);
     };
 
     for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
         if k.eq_ignore_ascii_case("filter") {
-            if let Some(filter) = parse_eq_expr(&v) {
-                parsed.filter = Some(filter);
+            let filter = parse_eq_expr(&v)?;
+            if parsed.filter.is_some() || !attributes.contains(&filter.attr.as_str()) {
+                return None;
             }
+            parsed.filter = Some(filter);
         } else if k.eq_ignore_ascii_case("startindex") {
             if let Ok(idx) = v.trim().parse::<usize>() {
                 parsed.start_index = idx.max(1);
@@ -79,7 +79,7 @@ pub fn parse_scim_query(query: Option<&str>) -> ScimQuery {
         }
     }
 
-    parsed
+    Some(parsed)
 }
 
 /// Apply RFC 7644 1-based `startIndex` and optional `count` pagination to matched resources.
@@ -93,64 +93,22 @@ pub fn paginate<T>(
     let total = items.len();
     let effective_start = start_index.max(1);
     let offset = effective_start.saturating_sub(1);
-    let page: Vec<T> = match count {
-        Some(limit) => items.into_iter().skip(offset).take(limit).collect(),
-        None => items.into_iter().skip(offset).collect(),
-    };
+    let page: Vec<T> = items
+        .into_iter()
+        .skip(offset)
+        .take(count.unwrap_or(200).min(200))
+        .collect();
     (total, effective_start, page)
 }
 
 fn parse_eq_expr(expr: &str) -> Option<EqFilter> {
-    let trimmed = expr.trim();
-    let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
-    if parts.len() == 3 && parts[1].eq_ignore_ascii_case("eq") {
-        let attr = parts[0].trim().to_ascii_lowercase();
-        let val = parts[2].trim().trim_matches('"').to_owned();
-        return Some(EqFilter { attr, value: val });
-    }
-    None
-}
-
-/// Extract member user IDs from a SCIM PATCH `members` operation value.
-pub fn extract_member_ids(value: Option<Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(items)) => items
-            .into_iter()
-            .filter_map(|item| match item {
-                Value::String(s) => Some(s),
-                Value::Object(map) => map
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                _ => None,
-            })
-            .filter(|s| !s.trim().is_empty())
-            .collect(),
-        Some(Value::Object(map)) => map
-            .get("value")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| vec![s.to_owned()])
-            .unwrap_or_default(),
-        Some(Value::String(s)) if !s.trim().is_empty() => vec![s],
-        _ => Vec::new(),
-    }
-}
-
-/// Extract the target member ID from a SCIM PATCH path filter like `members[value eq "<id>"]`.
-pub fn extract_member_filter_id(path: &str) -> Option<String> {
-    let start = path.find('[')?;
-    let end = path.rfind(']')?;
-    if end <= start {
+    let (field, rest) = expr.trim().split_once(char::is_whitespace)?;
+    let (op, value) = rest.trim_start().split_once(char::is_whitespace)?;
+    if !op.eq_ignore_ascii_case("eq") {
         return None;
     }
-    let expr = &path[start + 1..end];
-    let parts: Vec<&str> = expr.splitn(3, ' ').collect();
-    if parts.len() == 3
-        && parts[0].eq_ignore_ascii_case("value")
-        && parts[1].eq_ignore_ascii_case("eq")
-    {
-        return Some(parts[2].trim().trim_matches('"').to_owned());
-    }
-    None
+    Some(EqFilter {
+        attr: field.to_ascii_lowercase(),
+        value: serde_json::from_str(value.trim()).ok()?,
+    })
 }
