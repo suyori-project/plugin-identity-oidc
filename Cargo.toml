@@ -14,8 +14,8 @@ jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_r
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "http2", "charset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "e7c42876aa38ca6583b03836f752f16bc0d8e273" }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "e7c42876aa38ca6583b03836f752f16bc0d8e273" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
